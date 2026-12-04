@@ -1,0 +1,7 @@
+target/build/
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+.env
+reports/

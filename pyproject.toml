@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "culprit-qnx"
+version = "0.1.0"
+description = "Names the thread that made your QNX 8.0 deadline late: causal analysis of QNX kernel traces"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+ai = ["anthropic"]
+dev = ["pytest"]
+
+[project.scripts]
+culprit = "culprit.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["culprit*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

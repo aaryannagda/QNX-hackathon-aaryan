@@ -1,0 +1,7 @@
+# Files that run or build on the QNX target keep LF endings, even when the
+# repo is checked out on Windows with core.autocrlf=true. A CRLF capture.sh
+# fails under the target's sh.
+*.sh      text eol=lf
+*.c       text eol=lf
+*.h       text eol=lf
+Makefile  text eol=lf
