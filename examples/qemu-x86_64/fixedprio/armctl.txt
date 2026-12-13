@@ -1,0 +1,2 @@
+armctl: bug=fixedprio pid=10903587 running for 2 s
+armctl: bug=fixedprio cycles=403 misses=51 worst_response_us=8355 deadline_us=5000

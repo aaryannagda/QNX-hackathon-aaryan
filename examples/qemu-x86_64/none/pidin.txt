@@ -1,0 +1,6 @@
+     pid tid name                         prio STATE          Blocked                     
+10567715   1 data/home/qnxuser/armctl      10r NANOSLEEP                                  
+10567715   2 data/home/qnxuser/armctl      40f RECEIVE        1                           
+10567715   3 data/home/qnxuser/armctl      10f RECEIVE        2                           
+10567715   4 data/home/qnxuser/armctl      25f RECEIVE        3                           
+10567715   5 data/home/qnxuser/armctl      40f RECEIVE        4                           

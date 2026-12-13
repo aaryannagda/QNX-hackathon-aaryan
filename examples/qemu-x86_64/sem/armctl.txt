@@ -1,0 +1,2 @@
+armctl: bug=sem pid=10735651 running for 2 s
+armctl: bug=sem cycles=403 misses=49 worst_response_us=7534 deadline_us=5000

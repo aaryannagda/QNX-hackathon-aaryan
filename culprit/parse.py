@@ -19,6 +19,7 @@ events, which carry the high 32 bits, and detects wraps between them.
 
 from __future__ import annotations
 
+import gzip
 import os
 import re
 import shutil
@@ -35,6 +36,7 @@ ARG_COLON_RE = re.compile(r"(?P<key>[A-Za-z_][\w\->.\[\]()]*):(?P<value>\"[^\"]*
 # key = value, used by CONTROL events ("sequence = 33, num_events = 714").
 ARG_EQ_RE = re.compile(r"(?P<key>[A-Za-z_]\w*)\s*=\s*(?P<value>[^,\s]+)")
 CULPRIT_RE = re.compile(r"culprit:(?P<kind>[a-z]+)\b(?P<body>.*)$")
+CONT_RE = re.compile(r"^\s*[A-Za-z_][\w\->.\[\]()]*:\S")
 KV_RE = re.compile(r"(?P<key>\w+)=(?P<value>[^\s\"]*)")
 
 WRAP = 1 << 32
@@ -148,8 +150,10 @@ def parse_text(text: str | Iterable[str], cycles_per_sec: int | None = None, sou
         if h:
             header[h.group("key")] = h.group("value")
             continue
-        if line[:1].isspace() and events and not line.strip().startswith("--"):
-            # Continuation of the previous event (e.g. PROCCREATE_NAME's ppid/pid/name).
+        if events and not line.strip().startswith("--") and (line[:1].isspace() or CONT_RE.match(line)):
+            # Continuation of the previous event: PROCCREATE_NAME's ppid/pid/name, or wide-mode
+            # kernel-call arguments, one per line. QNX 8.0 right-aligns the keys, so a long
+            # key such as event->sigev_notify_function_p starts in column 0.
             prev = events[-1]
             prev.args.update(parse_args(line))
             prev.text += "\n" + line
@@ -166,7 +170,10 @@ def parse_text(text: str | Iterable[str], cycles_per_sec: int | None = None, sou
         raise ValueError(
             "trace has no TRACE_CYCLES_PER_SEC header; pass cycles_per_sec explicitly (--cps)"
         )
-    _unwrap(events)
+    if any(e.cycles > 0xFFFFFFFF for e in events):
+        pass  # QNX 8.0 prints the full 64-bit cycle count: nothing to unwrap
+    else:
+        _unwrap(events)
     events.sort(key=lambda e: (e.cycles, e.line))
     base = events[0].cycles if events else 0
     for e in events:
@@ -174,8 +181,20 @@ def parse_text(text: str | Iterable[str], cycles_per_sec: int | None = None, sou
     return Trace(header=header, events=events, cycles_per_sec=cps, unparsed=unparsed, source=source)
 
 
+def _decode_words(args: dict[str, str]) -> str:
+    """Rebuild a user-event string from its d0..dN words (little-endian 32-bit)."""
+    out = bytearray()
+    i = 0
+    while f"d{i}" in args:
+        w = parse_int(args[f"d{i}"], 0) or 0
+        out += (w & 0xFFFFFFFF).to_bytes(4, "little")
+        i += 1
+    return out.split(b"\0", 1)[0].decode("latin-1")
+
+
 def _make_event(lineno: int, m: re.Match[str], line: str) -> Event:
-    lsb = int(m.group("t"), 0) & 0xFFFFFFFF
+    raw = int(m.group("t"), 0)
+    lsb = raw & 0xFFFFFFFF
     cpu = int(m.group("cpu"))
     rest = m.group("rest")
     c = CLASS_RE.match(rest)
@@ -187,6 +206,11 @@ def _make_event(lineno: int, m: re.Match[str], line: str) -> Event:
     if "/" in name and cls in ("KER_CALL", "KER_EXIT"):
         name, _, n = name.partition("/")
         num = parse_int(n, None)
+    args = parse_args(argtext)
+    culprit = parse_culprit(line)
+    if culprit is None and cls == "USREVENT" and "d0" in args:
+        # traceprinter sometimes omits STR:"..." and prints only the raw words.
+        culprit = parse_culprit(_decode_words(args))
     return Event(
         line=lineno,
         lsb=lsb,
@@ -194,9 +218,10 @@ def _make_event(lineno: int, m: re.Match[str], line: str) -> Event:
         cls=cls,
         name=name,
         num=num,
-        args=parse_args(argtext),
+        args=args,
         text=line,
-        culprit=parse_culprit(line),
+        cycles=raw,  # replaced by _unwrap when only the low 32 bits were printed
+        culprit=culprit,
     )
 
 
@@ -288,5 +313,9 @@ def load(path: str | os.PathLike[str], traceprinter: str | None = None, cycles_p
         if out.returncode != 0 and not out.stdout:
             raise RuntimeError(f"traceprinter failed ({out.returncode}): {out.stderr.strip()}")
         return parse_text(out.stdout, cycles_per_sec=cycles_per_sec, source=str(p))
-    text = p.read_text(encoding="utf-8", errors="replace")
+    if p.suffix.lower() == ".gz":
+        with gzip.open(p, "rt", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    else:
+        text = p.read_text(encoding="utf-8", errors="replace")
     return parse_text(text, cycles_per_sec=cycles_per_sec, source=str(p))

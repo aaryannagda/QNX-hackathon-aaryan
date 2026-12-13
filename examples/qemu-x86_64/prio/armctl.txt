@@ -1,0 +1,2 @@
+armctl: bug=prio pid=11071523 running for 2 s
+armctl: bug=prio cycles=403 misses=52 worst_response_us=11938 deadline_us=5000

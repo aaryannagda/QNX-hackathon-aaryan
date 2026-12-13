@@ -323,8 +323,14 @@ def build(trace: Trace) -> Model:
 
         elif cls == "PROCESS":
             pid, name = ev.arg_int("pid"), ev.args.get("name")
+            tid = ev.arg_int("tid")
             if pid is not None and name:
-                processes[pid] = PurePosixPath(name.strip('"')).name or name
+                name = name.strip('"')
+                if tid is not None:  # PROCTHREAD_NAME: a thread's name, not its process's
+                    th = get((pid, tid))
+                    th.name = th.name or name
+                else:
+                    processes[pid] = PurePosixPath(name).name or name
 
         # Thread names from any event that carries pid, tid and name (e.g. PROCTHREAD_NAME).
         if (

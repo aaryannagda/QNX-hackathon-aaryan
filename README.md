@@ -7,8 +7,10 @@
 >   - the target-side demo app and capture script
 >   - the host parser and thread-timeline model
 >   - blame chains with rule-based explanations: `culprit analyze`, `summary` and `dump`
-> - Tested on simulated traces of every `--bug` mode.
-> - Next: the first real QNX capture, then the HTML report and the Claude layer.
+> - **Verified on real QNX 8.0:**
+>   - armctl was built with `qcc` and run on the QNX 8.0 quick-start image on QEMU x86_64 (8 CPUs).
+>   - Traces were captured with `tracelogger -w`.
+>   - Culprit names the correct root cause for every `--bug` mode. See `examples/qemu-x86_64/`.
 >
 > See [docs/DESIGN.md](docs/DESIGN.md).
 

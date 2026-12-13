@@ -1,0 +1,2 @@
+armctl: bug=none pid=10567715 running for 2 s
+armctl: bug=none cycles=403 misses=0 worst_response_us=2227 deadline_us=5000

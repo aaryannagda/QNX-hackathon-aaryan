@@ -161,7 +161,11 @@ def blame_window(model: Model, key: ThreadKey, t0: int, t1: int, depth: int = 0,
                 obj = next((iv.call.args[k] for k in OBJ_ARGS if k in iv.call.args), None)
                 n.call, n.obj = iv.call.name, obj
             w = iv.waker
-            if w is not None and w.kind == "thread":
+            if iv.state == "INTR":
+                # An interrupt thread waiting for hardware: whoever was running when the
+                # interrupt arrived did not cause the wait, so don't follow it.
+                n.waker = "a hardware interrupt"
+            elif w is not None and w.kind == "thread":
                 n.holder = w.key
                 if depth < MAX_DEPTH and w.key not in seen and w.key != key:
                     n.children = blame_window(model, w.key, a, b, depth + 1, seen | {key})
@@ -224,6 +228,12 @@ def classify(model: Model, victim: ThreadKey, path: list[Node], leaf: Node) -> D
 
     if leaf.ns <= 0:
         return None
+
+    # The victim was still waiting for its own wake-up (timer pulse, message) after the cycle
+    # was due. On QNX 8 timer pulses are delivered by a kernel thread, so the chain below this
+    # point is about delivery, not about a resource the victim needed.
+    if first_block is not None and first_block.key == victim and first_block.state in WAKE_STATES:
+        return diag("late_wakeup", holder_=None)
 
     if leaf.kind == "running":
         if leaf.key == victim:
