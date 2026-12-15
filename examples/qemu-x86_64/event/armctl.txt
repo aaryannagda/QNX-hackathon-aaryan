@@ -1,0 +1,2 @@
+armctl: bug=event pid=2285603 running for 2 s
+armctl: bug=event cycles=401 misses=51 worst_response_us=12851 deadline_us=5000

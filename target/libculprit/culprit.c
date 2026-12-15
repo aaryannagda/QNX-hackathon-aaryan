@@ -60,3 +60,18 @@ int culprit_mark(const char *text)
     return trace_logf(CULPRIT_EV_MARK, "culprit:mark pid=%d tid=%d text=%s",
                       getpid(), (int)pthread_self(), text != NULL ? text : "");
 }
+
+int culprit_flow_begin(const char *flow, unsigned id, unsigned long long origin_ns, unsigned deadline_us)
+{
+    unsigned long long now = mono_ns();
+    return trace_logf(CULPRIT_EV_FLOW_BEGIN,
+                      "culprit:fb pid=%d tid=%d flow=%s id=%u origin_ns=%llu now_ns=%llu deadline_us=%u",
+                      getpid(), (int)pthread_self(), flow != NULL ? flow : "flow", id,
+                      origin_ns != 0 ? origin_ns : now, now, deadline_us);
+}
+
+int culprit_flow_end(const char *flow, unsigned id)
+{
+    return trace_logf(CULPRIT_EV_FLOW_END, "culprit:fe pid=%d tid=%d flow=%s id=%u now_ns=%llu",
+                      getpid(), (int)pthread_self(), flow != NULL ? flow : "flow", id, mono_ns());
+}

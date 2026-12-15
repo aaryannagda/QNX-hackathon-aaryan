@@ -2,7 +2,7 @@
 # capture.sh: record a QNX kernel trace of armctl for Culprit.
 # Run as root on the QNX 8.0 target (tracelogger needs root).
 #
-#   sh capture.sh <bug> [seconds]      bug: none | sem | fixedprio | prio
+#   sh capture.sh <bug> [seconds]      bug: none | sem | fixedprio | prio | event
 #
 # Output goes to /tmp/culprit-<bug>/:
 #   trace.kev    kernel trace (wide mode)

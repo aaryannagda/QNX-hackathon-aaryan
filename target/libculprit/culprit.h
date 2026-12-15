@@ -26,6 +26,8 @@ extern "C" {
 #define CULPRIT_EV_CYCLE_BEGIN (_NTO_TRACE_USERFIRST + 101)
 #define CULPRIT_EV_CYCLE_END   (_NTO_TRACE_USERFIRST + 102)
 #define CULPRIT_EV_MARK        (_NTO_TRACE_USERFIRST + 103)
+#define CULPRIT_EV_FLOW_BEGIN  (_NTO_TRACE_USERFIRST + 104)
+#define CULPRIT_EV_FLOW_END    (_NTO_TRACE_USERFIRST + 105)
 
 /*
  * Name the calling thread (pthread_setname_np) and record its scheduling
@@ -44,6 +46,20 @@ int culprit_cycle_end(unsigned seq);
 
 /* Free-form annotation shown on the timeline, e.g. "telemetry: snapshot". */
 int culprit_mark(const char *text);
+
+/*
+ * End-to-end flows: one piece of data travelling through several threads, for
+ * example sensor sample -> filter -> actuator command. Call culprit_flow_begin()
+ * where the data is born and culprit_flow_end() where it has been acted on, in
+ * whichever threads those are, with the same flow name (no spaces) and id. Pass
+ * the id along with the data (for example in a pulse's value).
+ *
+ * origin_ns is the CLOCK_MONOTONIC time the flow's clock starts, typically the
+ * sample's release time, so a late producer counts against the flow; 0 means
+ * "now". deadline_us is the end-to-end budget.
+ */
+int culprit_flow_begin(const char *flow, unsigned id, unsigned long long origin_ns, unsigned deadline_us);
+int culprit_flow_end(const char *flow, unsigned id);
 
 #ifdef __cplusplus
 }

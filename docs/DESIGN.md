@@ -52,6 +52,12 @@ Built from `traceprinter` text. The parser uses regexes rather than fixed column
   - the `pidin` snapshot
   - `THREAD_CREATE` and `SCHED_SET` arguments
 - **Cycles.** `culprit:cb` and `culprit:ce` user events give each cycle's release, start and end, and so its lateness and whether it missed the deadline.
+- **Inferred cycles** (`culprit/infer.py`), when there are no markers. Threads woken by the kernel's `clock_cpu_N` threads at a steady period are periodic loops:
+  - the period comes from the median gap between wake-ups, refined by a fit through the earliest wake-ups (wake-ups are only ever late);
+  - a cycle runs from its release until the thread next waits for the timer.
+- **Per-moment priority.** Each interval keeps the priority QNX logged on the event that started it. QNX 8.0 logs a fresh `THREADY` when a mutex owner is boosted, so inheritance is visible.
+- **Flows.** `culprit:fb` / `culprit:fe` give a piece of data's origin (e.g. a sample's release) and the time it was acted on, possibly in another thread.
+- **Lost buffers.** Each CPU numbers its `CONTROL :BUFFER` events, so a jump in the sequence marks lost trace data on that CPU.
 
 ## Detectors
 
@@ -63,6 +69,16 @@ Built from `traceprinter` text. The parser uses regexes rather than fixed column
 
    The result is a tree whose leaves account for the lost time. For example: "control lost 6.1 ms: blocked on sem 0x8040 held by telemetry (prio 10), which was preempted by planner (prio 25) for 5.9 ms."
 3. **Priority inversion.** A blame chain where a thread whose priority falls between the waiter's and the holder's ran while the holder waited. Classified by mechanism: semaphore, fixed-priority channel, or mutex without priority inheritance.
+   In a longer chain, the inversion is pinned on the first link where priority fell below the culprit's:
+   - Semaphores, condition variables, joins and pulses never pass priority on.
+   - Mutexes and messages do, unless the thread at the other end is seen ready or running below the culprit.
+3b. **Other causes along the chain.**
+   - Event-driven waits: a `RECEIVE` ended by an application thread's pulse or message is followed into that thread, giving late input, input not ready yet, or inversion through an event.
+   - Waits on the system: `INTR` (hardware), `WAITPAGE` / `STACK` (page faults), `WAITTHREAD`, `NET_*` (Qnet), `STOPPED`.
+   - The victim's own timer waits: the release wait (late wake-up) versus a sleep it chose mid-cycle.
+   - Execution overruns: compared with the thread's usual cycle, measured from each cycle's own start.
+   - Flows: blamed back from the last stage over the whole origin-to-end window; a last stage that only polls on its timer is a sampling delay.
+   - Notes: other CPUs idle while a thread waited, and cycles overlapping lost trace buffers. Mostly-lost cycles are not guessed at.
 4. **Scheduling latency.** The delay from `READY` to `RUNNING` per thread, as p50, p99 and max.
 5. **CPU hog.** Each thread's share of the CPU in the window around a miss.
 6. **Interrupt pressure.** Time between `INT_ENTR` and `INT_EXIT` per window.

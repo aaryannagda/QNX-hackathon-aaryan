@@ -29,6 +29,13 @@
  *              prio 12 behind planner while control is REPLY-blocked.
  *   prio       planner given prio 45, above control: a plain priority
  *              assignment mistake.
+ *   event      an event-driven pipeline instead of control's own timer:
+ *                sampler  prio 10  every 5 ms  reads the encoder and pulses filter
+ *                filter   prio 30  on pulse    smooths the sample and pulses control
+ *                control  prio 40  on pulse    runs its usual cycle on that sample
+ *              Each sample is an end-to-end flow (culprit_flow_begin/end, 5 ms
+ *              budget from the sample's release). Pulses lend no priority, so
+ *              planner (25) holds up sampler (10) and, through filter, control.
  */
 #include <errno.h>
 #include <pthread.h>
@@ -56,6 +63,8 @@
 #define PRIO_PLANNER_BAD 45
 #define PRIO_SENSOR      12
 #define PRIO_TELEMETRY   10
+#define PRIO_FILTER      30  /* --bug=event */
+#define PRIO_SAMPLER     10  /* --bug=event */
 
 #define CONTROL_PERIOD   (5 * MS)
 #define CONTROL_WORK_US  300
@@ -65,12 +74,16 @@
 #define PLAN_PERIOD      (40 * MS)
 #define PLAN_PHASE       (1 * MS)
 #define PLAN_BURST_US    10000
+#define SAMPLE_WORK_US   80
+#define FILTER_WORK_US   200
 
 #define PULSE_CODE_TICK  (_PULSE_CODE_MINAVAIL)
+#define PULSE_CODE_DATA  (_PULSE_CODE_MINAVAIL + 1)
 #define SENSOR_MSG_READ  0x0101
+#define FLOW_SAMPLE      "sample"
 
-enum bug { BUG_NONE, BUG_SEM, BUG_FIXEDPRIO, BUG_PRIO };
-static const char *const bug_names[] = { "none", "sem", "fixedprio", "prio" };
+enum bug { BUG_NONE, BUG_SEM, BUG_FIXEDPRIO, BUG_PRIO, BUG_EVENT };
+static const char *const bug_names[] = { "none", "sem", "fixedprio", "prio", "event" };
 
 typedef struct {
     uint16_t type;
@@ -91,6 +104,8 @@ static enum bug g_bug = BUG_NONE;
 static uint64_t g_t0;            /* common CLOCK_MONOTONIC base for every timer */
 static uint64_t g_cycles_per_sec;
 static int g_sensor_chid = -1;
+static int g_filter_chid = -1;   /* --bug=event: sampler -> filter */
+static int g_control_chid = -1;  /* --bug=event: filter -> control */
 static int g_planner_prio = PRIO_PLANNER;
 
 static sem_t g_state_sem;
@@ -272,6 +287,74 @@ static void *sensor_main(void *arg)
     return NULL;
 }
 
+/* --bug=event: block until the previous stage's data pulse; returns the sample number. */
+static int wait_data_pulse(int chid)
+{
+    struct _pulse pulse;
+
+    for (;;) {
+        if (MsgReceivePulse(chid, &pulse, sizeof pulse, NULL) == -1) {
+            die("MsgReceivePulse(data)");
+        }
+        if (pulse.code == PULSE_CODE_DATA) {
+            return pulse.value.sival_int;
+        }
+    }
+}
+
+/*
+ * --bug=event, stage 1: take a sample every 5 ms and hand it to the filter.
+ * Each sample starts an end-to-end flow whose clock starts at its release.
+ */
+static void *sampler_main(void *arg)
+{
+    ticker_t tick;
+    int coid;
+    unsigned n;
+
+    (void)arg;
+    pin_to_cpu0();
+    culprit_register_thread("sampler", CONTROL_PERIOD / US, 0);
+    coid = ConnectAttach(0, 0, g_filter_chid, _NTO_SIDE_CHANNEL, 0);
+    if (coid == -1) {
+        die("ConnectAttach(filter)");
+    }
+    ticker_start(&tick, PRIO_SAMPLER, 0, CONTROL_PERIOD);
+
+    for (n = 0;; n++) {
+        ticker_wait(&tick);
+        burn_us(SAMPLE_WORK_US); /* "read the encoder" */
+        culprit_flow_begin(FLOW_SAMPLE, n, g_t0 + (uint64_t)n * CONTROL_PERIOD, CONTROL_PERIOD / US);
+        /* The pulse carries the filter's own priority, so receiving it does not change the filter's. */
+        if (MsgSendPulse(coid, PRIO_FILTER, PULSE_CODE_DATA, (int)n) == -1) {
+            die("MsgSendPulse(filter)");
+        }
+    }
+    return NULL;
+}
+
+/* --bug=event, stage 2: smooth each sample and pass it to control. */
+static void *filter_main(void *arg)
+{
+    int coid;
+
+    (void)arg;
+    pin_to_cpu0();
+    culprit_register_thread("filter", 0, 0);
+    coid = ConnectAttach(0, 0, g_control_chid, _NTO_SIDE_CHANNEL, 0);
+    if (coid == -1) {
+        die("ConnectAttach(control)");
+    }
+    for (;;) {
+        int n = wait_data_pulse(g_filter_chid);
+        burn_us(FILTER_WORK_US);
+        if (MsgSendPulse(coid, PRIO_CONTROL, PULSE_CODE_DATA, n) == -1) {
+            die("MsgSendPulse(control)");
+        }
+    }
+    return NULL;
+}
+
 static void *control_main(void *arg)
 {
     ticker_t tick;
@@ -286,14 +369,20 @@ static void *control_main(void *arg)
     if (coid == -1) {
         die("ConnectAttach(sensor)");
     }
-    ticker_start(&tick, PRIO_CONTROL, 0, CONTROL_PERIOD);
+    if (g_bug != BUG_EVENT) {
+        ticker_start(&tick, PRIO_CONTROL, 0, CONTROL_PERIOD);
+    }
 
     for (seq = 0;; seq++) {
         sensor_req_t req = { SENSOR_MSG_READ, 1 };
         sensor_rep_t rep;
         uint64_t release, response;
 
-        ticker_wait(&tick);
+        if (g_bug == BUG_EVENT) {
+            seq = (unsigned)wait_data_pulse(g_control_chid); /* the sample's number is the cycle's */
+        } else {
+            ticker_wait(&tick);
+        }
         release = g_t0 + (uint64_t)seq * CONTROL_PERIOD;
         culprit_cycle_begin(seq, release);
 
@@ -307,6 +396,9 @@ static void *control_main(void *arg)
         state_unlock();
 
         burn_us(CONTROL_WORK_US); /* the control law and actuator output */
+        if (g_bug == BUG_EVENT) {
+            culprit_flow_end(FLOW_SAMPLE, seq);
+        }
         culprit_cycle_end(seq);
 
         response = now_ns() - release;
@@ -360,7 +452,7 @@ static void *planner_main(void *arg)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: armctl [--bug=none|sem|fixedprio|prio] [--seconds=N]\n");
+    fprintf(stderr, "usage: armctl [--bug=none|sem|fixedprio|prio|event] [--seconds=N]\n");
     exit(EXIT_FAILURE);
 }
 
@@ -420,10 +512,23 @@ int main(int argc, char **argv)
     /* Defect for --bug=prio: the planner outranks the control loop. */
     g_planner_prio = (g_bug == BUG_PRIO) ? PRIO_PLANNER_BAD : PRIO_PLANNER;
 
+    /* --bug=event: the pipeline's channels (pulses lend no priority: the defect). */
+    if (g_bug == BUG_EVENT) {
+        g_filter_chid = ChannelCreate(0);
+        g_control_chid = ChannelCreate(0);
+        if (g_filter_chid == -1 || g_control_chid == -1) {
+            die("ChannelCreate(pipeline)");
+        }
+    }
+
     /* Start every timer from one aligned base, at least 100 ms in the future. */
     g_t0 = (now_ns() / (100 * MS) + 2) * (100 * MS);
 
     spawn("sensor", PRIO_SENSOR, sensor_main, NULL);
+    if (g_bug == BUG_EVENT) {
+        spawn("sampler", PRIO_SAMPLER, sampler_main, NULL);
+        spawn("filter", PRIO_FILTER, filter_main, NULL);
+    }
     spawn("telemetry", PRIO_TELEMETRY, telemetry_main, NULL);
     spawn("planner", g_planner_prio, planner_main, NULL);
     spawn("control", PRIO_CONTROL, control_main, NULL);

@@ -1,0 +1,8 @@
+     pid tid name                         prio STATE          Blocked                     
+ 2285603   1 data/home/qnxuser/armctl      10r NANOSLEEP                                  
+ 2285603   2 data/home/qnxuser/armctl      40f RECEIVE        1                           
+ 2285603   3 data/home/qnxuser/armctl      10f READY                                      
+ 2285603   4 data/home/qnxuser/armctl      30f RECEIVE        2                           
+ 2285603   5 data/home/qnxuser/armctl      10f READY                                      
+ 2285603   6 data/home/qnxuser/armctl      25f RUNNING                                    
+ 2285603   7 data/home/qnxuser/armctl      40f RECEIVE        3                           

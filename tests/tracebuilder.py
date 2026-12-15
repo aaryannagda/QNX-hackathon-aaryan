@@ -13,9 +13,25 @@ from __future__ import annotations
 
 
 class TraceBuilder:
-    def __init__(self, cps: int = 1_000_000_000, ncpu: int = 1, msb: int = 0x37B0, lsb0: int = 0xFFF0_0000):
+    def __init__(
+        self,
+        cps: int = 1_000_000_000,
+        ncpu: int = 1,
+        msb: int = 0x37B0,
+        lsb0: int = 0xFFF0_0000,
+        buffer_us: float | None = None,
+        lose: tuple[float, float] | None = None,
+    ):
+        """``buffer_us``: write a CONTROL BUFFER event (numbered per CPU, like QNX) every
+        ``buffer_us``. ``lose``: drop every event and buffer marker in [start, end) us, as if
+        those trace buffers overflowed."""
         self.cps = cps
         self.base = (msb << 32) | lsb0
+        self.buffer_us = buffer_us or (500.0 if lose else None)
+        self.lose = lose
+        self._next_buf = 0.0
+        self._seq = 0
+        self._drop = False
         self.lines = [
             "TRACEPRINTER version 1.02",
             "TRACEPARSER LIBRARY version 1.02",
@@ -35,10 +51,29 @@ class TraceBuilder:
     def _cycles(self, us: float) -> int:
         return self.base + round(us * self.cps / 1_000_000)
 
-    def _t(self, us: float, cpu: int) -> str:
+    def _stamp(self, us: float, cpu: int) -> str:
         return f"t:0x{self._cycles(us) & 0xFFFFFFFF:08x} CPU:{cpu:02d}"
 
+    def _lost(self, us: float) -> bool:
+        return self.lose is not None and self.lose[0] <= us < self.lose[1]
+
+    def _t(self, us: float, cpu: int) -> str:
+        if self.buffer_us:
+            while us >= self._next_buf:
+                self._seq += 1
+                if not self._lost(self._next_buf):
+                    self.lines.append(
+                        f"{self._stamp(self._next_buf, 0)} CONTROL         :BUFFER             "
+                        f"sequence = {self._seq}, num_events = 100"
+                    )
+                self._next_buf += self.buffer_us
+        self._drop = self._lost(us)
+        return self._stamp(us, cpu)
+
     def raw(self, line: str) -> "TraceBuilder":
+        if self._drop:  # the event this line belongs to fell in a lost buffer
+            self._drop = False
+            return self
         self.lines.append(line)
         return self
 
@@ -52,8 +87,9 @@ class TraceBuilder:
         self.raw(f"                       pid:{pid}")
         return self.raw(f"                      name:{name}")
 
-    def th(self, us: float, state: str, pid: int, tid: int, cpu: int = 0) -> "TraceBuilder":
-        return self.raw(f"{self._t(us, cpu)} THREAD  :TH{state:<12} pid:{pid} tid:{tid} ")
+    def th(self, us: float, state: str, pid: int, tid: int, cpu: int = 0, prio: int | None = None) -> "TraceBuilder":
+        p = f"priority:{prio} policy:1 " if prio is not None else ""
+        return self.raw(f"{self._t(us, cpu)} THREAD  :TH{state:<12} pid:{pid} tid:{tid} {p}")
 
     def kcall(self, us: float, name: str, num: int, cpu: int = 0, **args: object) -> "TraceBuilder":
         a = " ".join(f"{k}:{v}" for k, v in args.items())
@@ -78,6 +114,41 @@ class TraceBuilder:
 
 # Monotonic-clock origin used by the synthetic app (arbitrary).
 MONO0 = 7_000_000_000
+
+
+def interrupt_storm(kind: str = "isr") -> str:
+    """control (prio 40, 5 ms) is released at 5100 us but interrupt work holds CPU 0 for 6 ms.
+
+    kind="isr": as INT_ENTR/INT_EXIT around a 6 ms handler, with the CPU otherwise idle.
+    kind="kernel": as QNX 8.0 shows it, a procnto thread (pid 1, prio 254) running for 6 ms.
+    """
+    b = TraceBuilder()
+    b.proc(0, 100, "/tmp/armctl")
+    b.th(0, "RUNNING", 1, 1, prio=0)
+    b.th(0, "RECEIVE", 100, 4, prio=40)
+    b.user(1, "culprit:reg pid=100 tid=4 name=control prio=40 policy=fifo period_us=5000 deadline_us=5000")
+    # Cycle 0: normal.
+    b.irq_enter(100).th(100, "READY", 100, 4, prio=40).irq_exit(100)
+    b.th(100, "READY", 1, 1, prio=0).th(100, "RUNNING", 100, 4, prio=40)
+    b.user(105, f"culprit:cb pid=100 tid=4 seq=0 release_ns={MONO0 + 100_000} now_ns={MONO0 + 105_000}")
+    b.user(400, f"culprit:ce pid=100 tid=4 seq=0 now_ns={MONO0 + 400_000}")
+    b.kcall(405, "MSG_RECEIVEV", 14, chid="0x00000002").th(405, "RECEIVE", 100, 4, prio=40)
+    b.th(405, "RUNNING", 1, 1, prio=0)
+    # Cycle 1: released at 5100 us, held off until 11100 us.
+    if kind == "isr":
+        b.irq_enter(5100).th(5100, "READY", 100, 4, prio=40)
+        b.irq_exit(11100)
+        b.th(11100, "READY", 1, 1, prio=0)
+    else:
+        b.irq_enter(5100).th(5100, "READY", 100, 4, prio=40).irq_exit(5100)
+        b.th(5100, "READY", 1, 1, prio=0).th(5100, "RUNNING", 1, 20, prio=254)
+        b.th(11100, "INTR", 1, 20, prio=254)
+    b.th(11100, "RUNNING", 100, 4, prio=40)
+    b.user(11105, f"culprit:cb pid=100 tid=4 seq=1 release_ns={MONO0 + 5_100_000} now_ns={MONO0 + 11_105_000}")
+    b.user(11400, f"culprit:ce pid=100 tid=4 seq=1 now_ns={MONO0 + 11_400_000}")
+    b.kcall(11405, "MSG_RECEIVEV", 14, chid="0x00000002").th(11405, "RECEIVE", 100, 4, prio=40)
+    b.th(11405, "RUNNING", 1, 1, prio=0)
+    return b.text()
 
 
 def sem_inversion() -> str:

@@ -1,10 +1,10 @@
 # Culprit
 
-**Culprit reads a QNX 8.0 kernel trace and tells you which deadline was missed, which thread made it late, and how to fix it.**
+**Culprit reads a QNX 8.0 kernel trace and tells you which deadline was missed, which thread made it late, why, and how to fix it.**
 
-Hackathon category: **Developer Tooling & Host Tools**.
-- Host tool: Python, Windows / macOS / Linux.
-- Target side: built with QNX SDP 8.0 `qcc`, run on QNX 8.0 (QEMU x86_64).
+- **Category:** Developer Tooling & Host Tools
+- **Host tool:** Python 3.10+, no dependencies; runs on Windows, macOS and Linux.
+- **Target side:** C, built with QNX SDP 8.0 `qcc`, run on QNX 8.0 (the quick-start QEMU image, x86_64).
 
 ```
 control (armctl 10735651/5, prio 40)
@@ -21,123 +21,129 @@ control (armctl 10735651/5, prio 40)
      Fix  Protect the shared data with a pthread_mutex_t instead of a sem_t. QNX mutexes use
           priority inheritance by default ...
 ```
-*The output above is real: Culprit run on a trace captured on QNX 8.0 (`examples/qemu-x86_64/sem/`).*
+*This is real output: Culprit run on a trace captured on QNX 8.0 ([`examples/qemu-x86_64/sem/`](examples/qemu-x86_64/sem)).*
 
-## The problem
+## Why it exists
 
-Real-time systems on QNX usually fail through deadline misses, not crashes. Robot joint controllers, ADAS pipelines and infusion pumps are typical cases. A control loop that runs late once every 40 ms looks the same whether the cause is:
+Real-time systems on QNX usually fail by missing deadlines, not by crashing. Robot controllers, ADAS pipelines and infusion pumps are typical examples. A loop that runs 6 ms late every 40 ms looks the same whatever the cause:
+- a semaphore used as a lock,
+- a server channel created with `_NTO_CHF_FIXED_PRIORITY`, or
+- a priority set one notch too high.
 
-- a **semaphore used as a lock** (semaphores have no priority inheritance),
-- a **server channel created with `_NTO_CHF_FIXED_PRIORITY`**, so the server stops inheriting its client's priority, or
-- a **priority set one notch too high**.
+The kernel trace holds the answer. But four seconds of `tracelogger` output is about 260,000 lines of text, and finding the cause by hand takes an expert a long time. Culprit does it in about two seconds.
 
-The kernel trace (`tracelogger`) holds the answer. But a few seconds of trace is hundreds of thousands of events, and finding the cause by hand takes an expert hours. Culprit does it in about two seconds.
+## How it works
 
-## What Culprit does
+1. **Parses** `traceprinter` output. Given a `.kev`, it runs `traceprinter` itself.
+2. **Rebuilds every thread's timeline**: running, ready or blocked. For each span it also records:
+   - the kernel call behind each wait,
+   - the thread that ended it,
+   - the priority QNX logged at that moment, so priority-inheritance boosts are visible.
+3. **Finds the late work:**
+   - cycles marked with `libculprit` (two small C files),
+   - timer-driven loops found from the trace alone (`--infer`),
+   - end-to-end flows of data across threads.
+4. **Accounts for every nanosecond** between release and completion:
+   - **ready time** is charged to whoever held the CPU;
+   - **blocked time** is charged to the thread that ended the wait, followed recursively through semaphores, mutexes, messages and pulses.
+5. **Names the cause and the fix** in plain English, grouping misses that share a cause.
 
-1. **Parses** `traceprinter` output, the text form of a `.kev` kernel trace.
-2. **Rebuilds every thread's timeline**: running, ready, or blocked (semaphore, mutex, reply, and so on). For each wait it also records:
-   - the kernel call that started it,
-   - the thread that ended it (who posted, unlocked or replied).
-3. **Finds missed deadlines** from cycle markers that the app emits with `libculprit` (two small C files).
-4. **Builds a blame chain for every missed cycle.** Every nanosecond between release and completion is attributed:
-   - **running**: the thread's own work.
-   - **ready**: whoever held the CPU is charged.
-   - **blocked**: Culprit follows the thread that ended the wait and attributes *its* time over the same span, recursively.
-5. **Classifies the cause** against QNX's failure patterns:
-   - priority inversion through a semaphore, a fixed-priority server, a mutex without priority inheritance, or a condition variable
-   - preemption by a higher-priority thread
-   - a lock held too long
-   - a slow server
-   - interrupt load
-   - a late wake-up
-   - execution overrun
-6. **Explains each finding** in plain English: the chain, why it happens on QNX, and a concrete fix. Misses that share a cause are grouped together.
+The diagnosis is deterministic and works offline, with no AI and no API key. It is built from the trace's own causal links, so it cannot invent a cause.
 
-The diagnosis is deterministic, built from the trace's own causal links, so it can't invent a cause. See [docs/DESIGN.md](docs/DESIGN.md).
+| Causes it recognises | |
+|---|---|
+| **Priority inversion** | Through a semaphore, a fixed-priority server, a mutex without priority inheritance, a condition variable, or a pulse. In a longer chain, it finds the link where the priority was lost. |
+| **CPU** | Preemption by a higher-priority thread, a same-priority thread keeping the CPU, kernel and interrupt work, a dependency starved of CPU |
+| **Waiting** | A lock held too long, a slow server, late input from the thread feeding the loop, input not produced yet, a late wake-up or interrupt, a sleep inside the cycle, hardware (`InterruptWait`), page faults, thread creation, Qnet, a stopped thread |
+| **Own code** | Execution overrun, compared with the thread's usual cycle and kernel calls |
+| **Flows** | Data that waits for the last stage's next timer tick |
+
+It also points out two more things:
+- **Idle cores:** other CPUs sat idle while a thread waited, which usually means its runmask is too narrow.
+- **Lost trace data:** a cycle overlaps lost trace buffers. Culprit reports this instead of guessing.
 
 ## Results on real QNX 8.0
 
-The demo app `armctl` is a simulated robot-joint controller. Its 5 ms control loop shares CPU 0 with a sensor server, a telemetry thread and a path planner. `--bug` selects one planted defect. Every defect produces the **same symptom**, about 6 ms late once every 40 ms, from a **different root cause**. Culprit names each one correctly:
+The demo app [`armctl`](target/demo/armctl.c) is a simulated robot-joint controller. Its 5 ms control loop shares CPU 0 with:
+- a sensor server,
+- a telemetry thread,
+- a path planner.
 
-| `--bug=` | Missed deadlines (armctl's own count) | Culprit's verdict |
+`--bug` plants one defect. The first four give the same symptom (about 6 ms late, once every 40 ms) from different root causes. Culprit names each one:
+
+| `--bug=` | Misses (armctl's own count) | Culprit's verdict |
 |---|---|---|
-| `none` | 0 / 403 (worst 2.2 ms) | No misses |
-| `sem` | 49 / 403 (worst 7.5 ms) | **Priority inversion through a semaphore**: telemetry held it, planner ran |
-| `fixedprio` | 51 / 403 (worst 8.4 ms) | **Priority inversion through a fixed-priority server**: sensor stuck at prio 12 behind planner |
-| `prio` | 52 / 403 (worst 11.9 ms) | **Preempted by a higher-priority thread**: planner at prio 45 |
+| `none` | 0 / 403 | No misses |
+| `sem` | 49 / 403 | **Priority inversion through a semaphore**: telemetry holds it, planner runs |
+| `fixedprio` | 51 / 403 | **Priority inversion through a fixed-priority server**: sensor stuck at prio 12 behind planner |
+| `prio` | 52 / 403 | **Preempted by a higher-priority thread**: planner set to prio 45 |
+| `event` | 51 / 401 | **Priority inversion through an event**: the pipeline sampler (prio 10) → filter (30) → control (40) is held up at the sampler. The end-to-end `sample` flow gets the same verdict. |
 
-Captured on 13 Dec 2026 on the QNX 8.0 quick-start QEMU image:
-- `uname`: `QNX qnxqemu 8.0.0 2026/06/05-16:26:03EDT x86pc x86_64`, 8 CPUs.
-- Tracing: `tracelogger -w`.
+On the four timer-driven traces, `--infer` ignores the markers and still finds:
+- the same loops and periods,
+- miss counts within 3 of the marker results,
+- the same verdict.
 
-Raw data for each mode is in [`examples/qemu-x86_64/<bug>/`](examples/qemu-x86_64):
-- `trace.kev`: the binary kernel trace.
-- `trace.txt.gz`: the `traceprinter` output.
-- `armctl.txt`: the app's own miss count.
-- `pidin.txt`: thread priorities during the run.
+The traces were captured on the QNX 8.0 quick-start QEMU image (`QNX qnxqemu 8.0.0 ... x86_64`, 8 CPUs) with `tracelogger -w`. Each [`examples/qemu-x86_64/<bug>/`](examples/qemu-x86_64) folder holds:
+- `trace.kev`: the binary trace,
+- `trace.txt.gz`: the `traceprinter` text,
+- `armctl.txt`: the app's own miss count,
+- `pidin.txt`: priorities during the run,
 - `system.txt`: `uname` and `pidin info`.
 
-## Quick start without QNX (for reviewers)
+## Try it without QNX
 
-The repo includes the real traces, so the analyzer runs anywhere with Python 3.10 or newer. It has no runtime dependencies.
+The real traces are in the repo, so the analyzer runs anywhere with Python 3.10 or newer:
 
 ```sh
 git clone https://github.com/aaryannagda/QNX-hackathon-aaryan.git
 cd QNX-hackathon-aaryan
-pip install -e .            # or skip this and use "python -m culprit" from the repo root
+pip install -e .            # or skip this and use "python -m culprit"
 
 culprit analyze examples/qemu-x86_64/sem/trace.txt.gz --tree
 culprit analyze examples/qemu-x86_64/fixedprio/trace.txt.gz
 culprit analyze examples/qemu-x86_64/prio/trace.txt.gz
+culprit analyze examples/qemu-x86_64/event/trace.txt.gz          # pulse pipeline and end-to-end flow
+culprit analyze examples/qemu-x86_64/sem/trace.txt.gz --infer    # no markers: find the loops alone
 culprit analyze examples/qemu-x86_64/none/trace.txt.gz
 ```
 
-## Build and run on QNX 8.0 (full reproduction)
+## Build and run on QNX 8.0
 
-Tested setup:
-
-| | |
+| Tested setup | |
 |---|---|
 | **QNX version** | QNX SDP 8.0 (QNX OS 8.0.0), free non-commercial QNX Everywhere licence |
-| **Target** | QNX 8.0 Quick Start Target Image for QEMU, x86_64 (QSC package `com.qnx.qnx800.quickstart.qemu`), 8 vCPUs, 4 GB |
+| **Target** | QNX 8.0 Quick Start Target Image for QEMU, x86_64 (package `com.qnx.qnx800.quickstart.qemu`), 8 vCPUs |
 | **Toolchain** | `qcc` from SDP 8.0, GCC 12.2.0, variant `gcc_ntox86_64` |
-| **Host** | Ubuntu 24.04 (here as WSL2 on Windows 11), QEMU 8.2 with KVM, Python 3.10+ |
+| **Host** | Ubuntu 24.04 (WSL2 on Windows 11), QEMU with KVM, Python 3.10+ |
 
-`aarch64le` (Raspberry Pi 4) builds with `make ARCH=aarch64le` but has not been tested on hardware.
+### 1. Install SDP 8.0 and the QEMU image
 
-### 1. Install QNX SDP 8.0 and the QEMU image (host)
-
-1. Create a myQNX account. Then, signed in, accept the non-commercial licence at https://www.qnx.com/products/everywhere/
-2. Install the QNX Software Center (Linux) from https://www.qnx.com/download/group.html?programid=29178
+1. Create a myQNX account and accept the non-commercial licence at https://www.qnx.com/products/everywhere/
+2. Install the QNX Software Center from https://www.qnx.com/download/group.html?programid=29178.
 3. In the Software Center, install **QNX SDP 8.0** to `~/qnx800` and the package **`com.qnx.qnx800.quickstart.qemu`**.
-4. Install QEMU and libvirt (for the `virbr0` network bridge `mkqnximage` uses), and give yourself KVM access:
+4. Install QEMU and libvirt, for the `virbr0` bridge that `mkqnximage` uses:
 
    ```sh
    sudo apt install -y qemu-system-x86 qemu-utils libvirt-daemon-system bridge-utils
-   sudo usermod -aG kvm,libvirt $USER        # log out and in again (WSL: wsl --shutdown)
+   sudo usermod -aG kvm,libvirt $USER        # then log out and in (WSL: wsl --shutdown)
    sudo virsh net-start default; sudo virsh net-autostart default
    ```
 
-### 2. Boot QNX 8.0 on QEMU
+### 2. Boot QNX 8.0
 
 ```sh
 cd ~/qnx800 && source qnxsdp-env.sh
 cd images/qemu && ./unpack_qemu_image.sh
-cd qemu && mkqnximage --run               # this terminal becomes the QNX serial console
+cd qemu && mkqnximage --run               # this terminal becomes the QNX console
 ```
 
-From a second terminal:
-1. Find the target's IP address:
-   ```sh
-   ip neigh show dev virbr0                  # or: mkqnximage --getip (needs the arp tool)
-   ```
-2. Install your SSH key, entering the account's password once:
-   ```sh
-   ssh-copy-id qnxuser@<target-ip>
-   ```
+In a second terminal, find the target's address and install your SSH key:
 
-The quick-start image documents `root`/`root` for the console. If you don't know the `qnxuser` password, set one with `passwd qnxuser` as root.
+```sh
+ip neigh show dev virbr0
+ssh-copy-id qnxuser@<target-ip>           # if needed, set the password as root (root/root): passwd qnxuser
+```
 
 ### 3. Build, capture and analyze: one command
 
@@ -146,77 +152,41 @@ cd QNX-hackathon-aaryan
 TARGET=qnxuser@<target-ip> scripts/run_on_target.sh
 ```
 
-The script runs on the host, in this order:
-1. Builds `target/` with `qcc`.
-2. Copies `armctl` and `capture.sh` to the target.
-3. For each `--bug` mode, runs `capture.sh` as root. That starts `tracelogger -w`, runs `armctl`, and saves a `pidin` snapshot.
-4. Copies the results back to `examples/qemu-x86_64/<bug>/`.
-5. Converts each `.kev` with the host `traceprinter` from SDP 8.0.
+[`scripts/run_on_target.sh`](scripts/run_on_target.sh) runs these steps:
+1. Builds [`target/`](target) with `qcc`.
+2. Copies `armctl` to the target.
+3. For each `--bug` mode, runs [`capture.sh`](target/scripts/capture.sh) as root. That runs `tracelogger -w`, `armctl` and `pidin`.
+4. Brings the results back to `examples/qemu-x86_64/<bug>/`.
+5. Converts each trace with the host `traceprinter`.
 6. Runs `culprit analyze` on each.
 
-### 3b. The same steps by hand
+You can choose modes with `BUGS="sem event"`, and the trace length with `SECS=4`.
 
-On the host:
+To run the steps by hand instead:
 
 ```sh
-source ~/qnx800/qnxsdp-env.sh
-make -C target ARCH=x86_64                          # -> target/build/x86_64/armctl
+make -C target ARCH=x86_64                                   # host, after sourcing qnxsdp-env.sh
 scp target/build/x86_64/armctl target/scripts/capture.sh qnxuser@<target-ip>:
-```
-
-On the QNX target (as root):
-
-```sh
-sudo sh capture.sh sem 4                            # -> /tmp/culprit-sem/{trace.kev,pidin.txt,armctl.txt,system.txt}
-./armctl --bug=sem --seconds=2                      # or run the app on its own; it prints its miss count
-```
-
-Back on the host:
-
-```sh
-scp -r qnxuser@<target-ip>:/tmp/culprit-sem .
-traceprinter -f culprit-sem/trace.kev -o culprit-sem/trace.txt
-culprit analyze culprit-sem/trace.txt --tree        # or pass trace.kev directly; culprit runs traceprinter itself
+ssh qnxuser@<target-ip> sudo sh capture.sh sem 4             # -> /tmp/culprit-sem/trace.kev
+scp qnxuser@<target-ip>:/tmp/culprit-sem/trace.kev .
+culprit analyze trace.kev --tree                             # runs traceprinter from QNX_HOST
 ```
 
 ## Evidence of QNX use
 
 | Where | What is QNX-specific |
 |---|---|
-| [`target/Makefile`](target/Makefile) | Built with QNX SDP 8.0 `qcc -Vgcc_nto$(ARCH)` |
-| [`target/demo/armctl.c`](target/demo/armctl.c) | Uses QNX kernel APIs, each listed below |
-| [`target/libculprit/culprit.c`](target/libculprit/culprit.c) | `trace_logf()` user events (`_NTO_TRACE_USERFIRST`+n) in the QNX kernel trace |
-| [`target/scripts/capture.sh`](target/scripts/capture.sh) | QNX `tracelogger -w -n 0 -s N` and `pidin`, run on the target |
-| [`culprit/parse.py`](culprit/parse.py) | Parser for QNX 8.0 `traceprinter` output, including details seen only on real QNX 8.0 (listed below) |
-| [`culprit/model.py`](culprit/model.py), [`culprit/blame.py`](culprit/blame.py) | QNX scheduling semantics, listed below |
-| [`examples/qemu-x86_64/`](examples/qemu-x86_64) | Real QNX 8.0 traces. Their headers read `TRACE_SYSNAME:: QNX` and `TRACE_SYS_RELEASE:: 8.0.0` |
-| [`tests/test_real_traces.py`](tests/test_real_traces.py) | Checks the release header and Culprit's verdict on every real trace |
+| [`target/Makefile`](target/Makefile) | Built with SDP 8.0 `qcc -Vgcc_nto$(ARCH)` |
+| [`target/demo/armctl.c`](target/demo/armctl.c) | QNX kernel APIs: `ChannelCreate(_NTO_CHF_FIXED_PRIORITY)`, `ConnectAttach`, `MsgSend`/`MsgReceive`/`MsgReply`, timer pulses (`SIGEV_PULSE_INIT`, `MsgReceivePulse`), `MsgSendPulse`, `ThreadCtl(_NTO_TCTL_RUNMASK)`, `ClockCycles()`, `SYSPAGE_ENTRY(qtime)` |
+| [`target/libculprit/`](target/libculprit) | Cycle and flow markers written into the QNX kernel trace with `trace_logf()` (`_NTO_TRACE_USERFIRST`+n) |
+| [`target/scripts/capture.sh`](target/scripts/capture.sh) | `tracelogger -w` and `pidin`, run on the target |
+| [`culprit/parse.py`](culprit/parse.py) | Reads QNX 8.0 `traceprinter` output: 64-bit timestamps, multi-line kernel-call arguments, `PROCTHREAD_NAME`, user events as raw `d0..dN` words, per-CPU buffer numbering |
+| [`culprit/model.py`](culprit/model.py), [`culprit/blame.py`](culprit/blame.py) | QNX scheduling semantics: thread states (`THSEM`, `THREPLY`, `THMUTEX`, `THINTR`, `THWAITPAGE`, ...), client-driven message priority, `_NTO_CHF_FIXED_PRIORITY`, owner-less semaphores, pulses lending no priority, the boost events QNX logs for mutex owners, timer delivery via `clock_cpu_N` threads |
+| [`examples/qemu-x86_64/`](examples/qemu-x86_64) | Real traces whose headers read `TRACE_SYSNAME:: QNX` and `TRACE_SYS_RELEASE:: 8.0.0` |
 
-The QNX kernel APIs in `armctl.c`:
-- `ChannelCreate(_NTO_CHF_FIXED_PRIORITY)`
-- `ConnectAttach`
-- `MsgSend` / `MsgReceive` / `MsgReply`
-- timer pulses through `SIGEV_PULSE_INIT` and `MsgReceivePulse`
-- `ThreadCtl(_NTO_TCTL_RUNMASK)`
-- `ClockCycles()`
-- `SYSPAGE_ENTRY(qtime)`
+## Use Culprit in your own QNX app
 
-The QNX 8.0 trace-format details `parse.py` handles:
-- 64-bit timestamps
-- multi-line wide-mode kernel-call arguments
-- `PROCTHREAD_NAME` thread names
-- user events as `d0..dN` words
-
-The QNX scheduling semantics in the model and blame engine:
-- thread states (`THSEM`, `THREPLY`, `THMUTEX`, `THINTR`, ...)
-- message-passing priority inheritance
-- `_NTO_CHF_FIXED_PRIORITY`
-- semaphores' lack of an owner
-- timer pulses delivered through `clock_cpu_N` interrupt threads
-
-## Use Culprit on your own QNX app
-
-1. Add `target/libculprit/culprit.{h,c}` to your project.
+1. Add [`target/libculprit/culprit.{h,c}`](target/libculprit) to your project.
 2. Register each periodic thread and bracket each cycle:
 
    ```c
@@ -231,62 +201,64 @@ The QNX scheduling semantics in the model and blame engine:
    }
    ```
 
-3. Capture with `tracelogger -w` and run `culprit analyze`. Wide mode is required, because Culprit needs kernel-call arguments such as `sync_p`.
+3. Optionally, track data that crosses threads:
+
+   ```c
+   culprit_flow_begin("sample", n, release_ns, 5000 /* end-to-end budget, us */);   /* where the data is born */
+   culprit_flow_end("sample", n);                                                  /* where it is acted on */
+   ```
+
+4. Capture with `tracelogger -w`, then run `culprit analyze`. Wide mode is needed for kernel-call arguments such as `sync_p`.
+
+Without markers, `culprit analyze` still finds timer-driven loops and uses each one's period as its deadline. Use `--deadline US` to set a different deadline. Event-driven loops and flows need the markers.
 
 ## Command reference
 
 ```sh
-culprit analyze TRACE [--thread NAME] [--tree] [--json] [--fail-on-miss] [--top N]
-culprit summary TRACE [--top N]      # threads by CPU, ready latency, periodic-thread stats
-culprit dump TRACE [--classes | --unparsed | --cls KER_CALL --name SYNC_SEM_WAIT]
+culprit analyze TRACE [--tree] [--thread NAME] [--top N] [--json] [--fail-on-miss] [--infer] [--deadline US]
+culprit summary TRACE [--top N] [--infer]
+culprit dump    TRACE [--classes | --unparsed | --cls KER_CALL --name SYNC_SEM_WAIT --limit N]
 ```
 
-- `TRACE` can be `traceprinter` text, `.txt.gz`, or a `.kev`. For a `.kev`, `traceprinter` is found through `QNX_HOST`, `PATH` or `--traceprinter`.
-- `--json` gives a machine-readable report.
-- `--fail-on-miss` exits 1 on any missed deadline, for use as a CI gate.
+- `TRACE` can be `traceprinter` text, `.txt.gz`, or `.kev`. For `.kev`, `traceprinter` is found through `--traceprinter`, `PATH` or `QNX_HOST`.
+- `analyze` explains every late cycle, then every late end-to-end flow. `--tree` adds the full blame tree of the worst one.
+- `summary` lists threads by CPU use and scheduling latency, plus per-loop miss statistics. `dump` prints parsed events.
+- `--json` writes a machine-readable report. `--fail-on-miss` exits 1 on any miss, so Culprit can act as a CI gate.
 
-## Tests
+## Testing
 
 ```sh
 pip install -e .[dev]
-python -m pytest        # 30 tests
+python -m pytest            # 105 tests
 ```
 
-The suite has three parts:
-- `tests/test_real_traces.py` runs Culprit on the four real QNX 8.0 traces.
-- `tests/simulate.py` is a small single-CPU QNX-like scheduler that replays armctl's `--bug` modes. It drives the unit tests for the blame engine.
-- `tests/test_parse.py` checks the parser against the line formats in the QNX documentation.
+- **Results:** the tests pass on Windows (Python 3.13) and Linux (3.12), and run 98% of the analyzer's code.
+- **Real QNX 8.0 traces** ([`tests/test_real_traces.py`](tests/test_real_traces.py)): the verdict for every `--bug` mode, with and without the markers.
+- **Every other cause** ([`tests/simulate.py`](tests/simulate.py)): a small QNX-like scheduler writes `traceprinter` text, with one scenario per cause in the table above.
+- **The command line and the parser:** every command and option end to end, including `.kev` loading, plus edge cases such as timestamp wrap-around and lost buffers.
+- **The C code and the scripts:** checked by building with `qcc` (no warnings) and by running `run_on_target.sh` on QNX 8.0. Culprit's miss counts match armctl's own.
 
 ## Limitations
 
-- **Cycle markers are needed.** Culprit needs `libculprit`'s markers to know each loop's deadline. An app without them still gets `culprit summary`, but not deadline analysis.
-- **Priorities come from two places:** the registration marker and the priority field on thread events. Priority-inheritance boosts are not modelled hop by hop through long chains.
-- **Planned but not built yet:**
-  - an HTML timeline report,
-  - Claude-generated explanations and "ask your trace" questions (today's explanations are rule-based),
-  - a `diff` of two traces for CI.
+- **Markers:** without them, only timer-driven loops are found. Event-driven loops and flows need `libculprit`.
+- **Indirect evidence:** some verdicts rest on it.
+  - A thread counts as pinned when it ran on one CPU over 99% of the time. The trace records only a pointer to the runmask.
+  - A wait counts as hardware when it is in `INTR` or was ended by a non-clock kernel thread.
+- **Not in a kernel trace:** cache misses, CPU frequency changes, and time taken by a VM's host. For an overrun with no extra kernel calls, Culprit says so instead of guessing.
+- **Tested setup:** QEMU x86_64 only. `make -C target ARCH=aarch64le` builds cleanly for ARM64 (for example, a Raspberry Pi 4), but that build has not been run on hardware.
 
 ## Repository layout
 
-| Path | What it is |
+| Path | Contents |
 |---|---|
-| `target/demo/armctl.c` | Demo controller with planted defects (`--bug=none/sem/fixedprio/prio`) |
-| `target/libculprit/` | Thread registration and cycle markers as trace user events |
-| `target/scripts/capture.sh` | Runs on the target: `tracelogger -w` plus the app plus `pidin` |
-| `scripts/run_on_target.sh` | Runs on the host: build, copy, capture every mode, convert, analyze |
-| `culprit/parse.py` | `traceprinter` text to events |
-| `culprit/model.py` | Thread timelines, CPU occupancy, wakers, cycles |
-| `culprit/blame.py` | Blame chains, cause classification, findings |
-| `culprit/explain.py` | Titles, chains, why and fix text; JSON report |
-| `culprit/cli.py` | `analyze`, `summary`, `dump` |
-| `examples/qemu-x86_64/` | Real QNX 8.0 captures |
-| `tests/` | pytest suite (real traces, simulator, parser) |
-| `docs/DESIGN.md` | Architecture and plan |
+| [`culprit/`](culprit) | The analyzer: `parse`, `model` (timelines), `infer` (loops without markers), `blame` (chains and causes), `explain` (text and JSON), `cli` |
+| [`target/demo/armctl.c`](target/demo/armctl.c) | Demo controller with planted defects (`--bug=none/sem/fixedprio/prio/event`) |
+| [`target/libculprit/`](target/libculprit) | Thread, cycle and flow markers for the trace |
+| [`target/scripts/capture.sh`](target/scripts/capture.sh), [`scripts/run_on_target.sh`](scripts/run_on_target.sh) | Capture on the target; build, capture and analyze from the host |
+| [`examples/qemu-x86_64/`](examples/qemu-x86_64) | Real QNX 8.0 traces |
+| [`tests/`](tests) | Test suite and the scheduler simulator |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | Design notes |
 
-## Project history
+## Project history and licence
 
-Everything was created during the hackathon submission period, starting 4 Dec 2026. There was no earlier codebase.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
+Culprit was written from scratch during the hackathon, starting on 4 Dec 2026. It is released under the MIT licence; see [LICENSE](LICENSE).

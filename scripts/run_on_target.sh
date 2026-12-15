@@ -11,7 +11,7 @@
 #   QNX_SDP  SDP install directory (default ~/qnx800)
 #   ARCH     x86_64 (QEMU, default) or aarch64le (Raspberry Pi 4)
 #   NAME     output folder under examples/ (default qemu-$ARCH)
-#   BUGS     modes to capture (default "none sem fixedprio prio")
+#   BUGS     modes to capture (default "none sem fixedprio prio event")
 #   SECS     seconds of tracing per mode (default 4)
 #
 # The target needs passwordless sudo, because tracelogger must run as root.
@@ -22,7 +22,7 @@ set -euo pipefail
 QNX_SDP=${QNX_SDP:-$HOME/qnx800}
 ARCH=${ARCH:-x86_64}
 NAME=${NAME:-qemu-$ARCH}
-BUGS=${BUGS:-none sem fixedprio prio}
+BUGS=${BUGS:-none sem fixedprio prio event}
 SECS=${SECS:-4}
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 OUT=$REPO/examples/$NAME
